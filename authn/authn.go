@@ -112,8 +112,12 @@ func (p StaticProvider) Authenticate(_ context.Context, header string) (Identity
 
 // JWKSProvider authenticates JWT-shaped credentials against a priompt-auth
 // key set. A credential that is not JWT-shaped, or fails verification, is
-// ErrUnrecognized — verification failures fall through to the chain's generic
-// rejection rather than leaking why.
+// ErrUnrecognized: verification failures fall through to the chain's generic
+// rejection rather than leaking why. The one exception is a token whose
+// signature is valid but whose exp has passed. That is reported as "token
+// expired", because the caller already holds a genuine token and needs to know
+// to fetch a new one. The signature is checked first, so a forged token can
+// never reach that message.
 type JWKSProvider struct {
 	Keys *KeySet
 }

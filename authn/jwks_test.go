@@ -5,11 +5,17 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // jwksServer serves a public key exactly as priompt-auth's /jwks endpoint does
@@ -23,39 +29,58 @@ func jwksServer(t *testing.T, kid string, pub ed25519.PublicKey) *httptest.Serve
 	return srv
 }
 
-// TestMintVerifyRoundTrip closes the loop the split repos could never test: a
-// token minted by the issuer, published through the real JWKS renderer, and
-// verified by the consumer — all three halves of the contract in one place.
+// TestExpiredJWTMessage: a token with a valid signature and a past exp is the
+// common, recoverable failure (fetch a new token), so it gets the specific
+// "token expired" message, the same one an expired static token gets.
 func TestExpiredJWTMessage(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	srv := jwksServer(t, "k1", pub)
 	tok := MintJWT(priv, "k1", Claims{Sub: "ci", Exp: time.Now().Add(-time.Minute).Unix()})
+
 	_, err := NewJWKS(srv.URL).Authenticate(context.Background(), "Bearer "+tok)
-	t.Logf("err = %v", err)
-	if err == nil || err.Error() != "rpc error: code = Unauthenticated desc = token expired" {
-		t.Errorf("expired JWT must be rejected with 'token expired', got err = %v", err)
+	if errors.Is(err, ErrUnrecognized) {
+		t.Fatal("expired JWT was reported as unrecognized; it must not fall through to the generic message")
+	}
+	if st, _ := status.FromError(err); st.Code() != codes.Unauthenticated || st.Message() != "token expired" {
+		t.Errorf("Authenticate: got %v, want Unauthenticated: token expired", err)
+	}
+
+	// The message has to survive the interceptor, which is what a client sees.
+	err = intercept(Interceptor(NewJWKS(srv.URL)), "Bearer "+tok)
+	if st, _ := status.FromError(err); st.Code() != codes.Unauthenticated || st.Message() != "token expired" {
+		t.Errorf("Interceptor: got %v, want Unauthenticated: token expired", err)
 	}
 }
 
-// A token whose signature is bad must keep the generic message even when
-// its exp has also passed: the signature is checked before expiry, so a
-// token that was never valid reveals nothing about itself.
+// A token whose signature is bad must keep the generic message even when its
+// exp has also passed: the signature is checked before expiry, so a token that
+// was never valid reveals nothing about itself.
 func TestExpiredJWTBadSignatureKeepsGenericMessage(t *testing.T) {
 	pub, _, _ := ed25519.GenerateKey(nil)
 	srv := jwksServer(t, "k1", pub)
 	_, otherPriv, _ := ed25519.GenerateKey(nil)
 	tok := MintJWT(otherPriv, "k1", Claims{Sub: "ci", Exp: time.Now().Add(-time.Minute).Unix()})
-	_, err := NewJWKS(srv.URL).Authenticate(context.Background(), "Bearer "+tok)
-	if err == nil || err.Error() != "credential not recognized" {
-		t.Errorf("bad-signature token with a past exp must stay unrecognized, got err = %v", err)
+
+	if _, err := NewJWKS(srv.URL).Authenticate(context.Background(), "Bearer "+tok); !errors.Is(err, ErrUnrecognized) {
+		t.Errorf("Authenticate: got %v, want ErrUnrecognized", err)
 	}
-	// And through the interceptor it must surface as the generic message.
-	chain := Interceptor(NewJWKS(srv.URL))
-	if ok, _, _ := run(chain, "Bearer "+tok); ok {
-		t.Error("bad-signature token must not pass the interceptor")
+	err := intercept(Interceptor(NewJWKS(srv.URL)), "Bearer "+tok)
+	if st, _ := status.FromError(err); st.Code() != codes.Unauthenticated || st.Message() != "invalid or missing token" {
+		t.Errorf("Interceptor: got %v, want Unauthenticated: invalid or missing token", err)
 	}
 }
 
+// intercept runs interceptor once and returns the error the client would see;
+// run, in authn_test.go, reports only whether the handler was reached.
+func intercept(interceptor grpc.UnaryServerInterceptor, header string) error {
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", header))
+	_, err := interceptor(ctx, nil, &grpc.UnaryServerInfo{}, func(context.Context, any) (any, error) { return nil, nil })
+	return err
+}
+
+// TestMintVerifyRoundTrip closes the loop the split repos could never test: a
+// token minted by the issuer, published through the real JWKS renderer, and
+// verified by the consumer — all three halves of the contract in one place.
 func TestMintVerifyRoundTrip(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	kid := KeyID(pub)
